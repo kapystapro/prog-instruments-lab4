@@ -6,9 +6,43 @@ from html import unescape
 from .patterns import CARD, FIELD_SPECS, SPACE, TAG
 
 
+class InvalidCard(ValueError):
+    """A card contains a missing, repeated or invalid field."""
+
+
 def clean_text(value: str) -> str:
     """Remove inline tags, decode HTML entities and normalize whitespace."""
     return SPACE.sub(" ", unescape(TAG.sub("", value))).strip()
+
+
+def extract_fields(body: str) -> dict[str, str]:
+    """Extract and validate the fields of a single card in schema order."""
+    values: dict[str, str] = {}
+    for spec in FIELD_SPECS:
+        matches = spec.extractor.findall(body)
+        if len(matches) != 1:
+            raise InvalidCard(f"поле {spec.name} отсутствует или повторяется")
+        value = clean_text(matches[0])
+        if spec.validator.fullmatch(value) is None:
+            raise InvalidCard(f"неверное поле {spec.name}: {value!r}")
+        values[spec.name] = value
+    return values
+
+
+def normalize_price(value: str) -> str:
+    """Convert a validated price to decimal rubles for CSV export."""
+    price = Decimal(value.replace("₽", "").replace(" ", "").replace(",", "."))
+    return f"{price:.2f}"
+
+
+def build_row(values: dict[str, str]) -> dict[str, str]:
+    """Transform validated fields into a row of the output table."""
+    return {
+        "name": values["name"],
+        "sku": values["sku"],
+        "price_rub": normalize_price(values["price"]),
+        "availability": values["availability"].capitalize(),
+    }
 
 
 def parse_catalog(source: str) -> tuple[list[dict[str, str]], list[str]]:
@@ -17,30 +51,17 @@ def parse_catalog(source: str) -> tuple[list[dict[str, str]], list[str]]:
     errors: list[str] = []
     seen: set[str] = set()
     for number, card in enumerate(CARD.finditer(source), 1):
-        values: dict[str, str] = {}
-        for spec in FIELD_SPECS:
-            field = spec.name
-            matches = spec.extractor.findall(card.group("body"))
-            if len(matches) != 1:
-                errors.append(f"Карточка {number}: поле {field} отсутствует или повторяется")
-                break
-            value = clean_text(matches[0])
-            if spec.validator.fullmatch(value) is None:
-                errors.append(f"Карточка {number}: неверное поле {field}: {value!r}")
-                break
-            values[field] = value
-        else:
-            if values["sku"] in seen:
-                errors.append(f"Карточка {number}: повтор артикула {values['sku']}")
-                continue
-            price = Decimal(values["price"].replace("₽", "").replace(" ", "").replace(",", "."))
-            rows.append({
-                "name": values["name"],
-                "sku": values["sku"],
-                "price_rub": f"{price:.2f}",
-                "availability": values["availability"].capitalize(),
-            })
-            seen.add(values["sku"])
+        try:
+            values = extract_fields(card.group("body"))
+        except InvalidCard as error:
+            errors.append(f"Карточка {number}: {error}")
+            continue
+        sku = values["sku"]
+        if sku in seen:
+            errors.append(f"Карточка {number}: повтор артикула {sku}")
+            continue
+        rows.append(build_row(values))
+        seen.add(sku)
     if not rows and not errors:
         errors.append("Карточки товаров не найдены")
     return rows, errors
